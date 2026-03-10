@@ -1,0 +1,30 @@
+# 基础依赖
+requests==2.31.0
+openai==1.10.0
+typing-extensions==4.12.2
+fastapi>=0.115.0,<1.0.0
+uvicorn>=0.30.0,<1.0.0
+pydantic>=2.7.0,<3.0.0
+
+# 数据处理
+pandas==2.1.4
+numpy==1.26.4
+tqdm==4.66.2
+scipy==1.12.0
+matplotlib==3.9.2
+
+# 机器学习和深度学习
+torch==2.5.1
+transformers==4.52.1
+datasets==2.16.1
+accelerate==1.12.0
+peft==0.7.0
+trl==0.7.0
+bitsandbytes==0.41.2
+
+# RAG系统依赖
+pymilvus==2.4.3
+flask==2.3.3
+jieba==0.42.1
+marshmallow<4
+httpx==0.26.0

@@ -1,0 +1,18 @@
+# ===== 大模型目录（不进 Git） =====
+SFT/qwen3-0_6b/
+SFT/qwen3-0_6b_lora_v2_last_assistant/
+SFT/qwen3-0_6b_lora_v2_merged/
+
+# 数据库文件
+milvus.db
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 日志
+*.log
+
+# 可能较大的中间结果（有的话再按需补充）
+outputs/
+checkpoints/
