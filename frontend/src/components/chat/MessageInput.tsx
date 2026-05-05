@@ -5,7 +5,7 @@ import { sendChat } from "../../api/chat";
 
 export default function MessageInput() {
   const { user } = useAuth();
-  const { currentSession, appendMessage } = useChat();
+  const { currentSession, appendMessage, setToolTrace, setMemoryHits, refreshMemories } = useChat();
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -30,13 +30,17 @@ export default function MessageInput() {
     try {
       const res = await sendChat({
         session_id: currentSession.id,
+        user_id: user?.id ?? "guest",
         user_input: content,
         user_name: user?.name ?? "用户",
         user_city_id: "101010100",
         travel_date_range: currentSession.dateRange ?? "2025-09-15~2025-10-05",
         start_coordinates: "116.481028,39.989643",
+        city: currentSession.city,
         model_name: currentSession.modelId,
       });
+      setToolTrace(res.tool_trace || []);
+      setMemoryHits(res.memory_hits || []);
       const assistantMessage = {
         id: crypto.randomUUID(),
         role: "assistant" as const,
@@ -44,6 +48,7 @@ export default function MessageInput() {
         timestamp: new Date().toISOString(),
       };
       appendMessage(currentSession.id, assistantMessage);
+      refreshMemories().catch(() => undefined);
     } catch (err) {
       const assistantMessage = {
         id: crypto.randomUUID(),
@@ -91,4 +96,3 @@ export default function MessageInput() {
     </form>
   );
 }
-

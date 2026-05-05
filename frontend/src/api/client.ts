@@ -32,5 +32,6 @@ export const apiClient = {
       body: JSON.stringify(body),
       authToken,
     }),
+  delete: <T>(path: string, authToken?: string) =>
+    request<T>(path, { method: "DELETE", authToken }),
 };
-

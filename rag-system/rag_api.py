@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # 配置
 BASE_DIR = Path(__file__).resolve().parent
-DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "sk-1fbb0a161e044313b4e60d0b0324bea2")
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
 DASHSCOPE_BASE_URL = os.getenv("TRAVEL_ASSISTANT_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 EMBEDDING_MODEL = "text-embedding-v4"
 EMBEDDING_DIMENSIONS = 1024
@@ -98,6 +98,9 @@ class RAGService:
     
     def get_embedding(self, text: str) -> List[float]:
         """获取文本的embedding向量"""
+        if not DASHSCOPE_API_KEY:
+            logger.error("DASHSCOPE_API_KEY 未配置，无法获取 embedding")
+            return None
         try:
             response = self.client.embeddings.create(
                 model=EMBEDDING_MODEL,

@@ -10,6 +10,18 @@ milvus.db
 __pycache__/
 *.pyc
 
+# Frontend local dependencies/build cache
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# macOS local files
+.DS_Store
+
+# Local DB locks
+*.db.lock
+rag-system/.milvus.db.lock
+
 # 日志
 *.log
 

@@ -4,20 +4,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any, Dict, List
 
 import requests
 
-from .config import settings
-from .local_model import extract_tool_calls, get_local_model_runner, strip_tool_call_blocks
-from .tools.hotel import get_hotel_recommendations, get_hotel_reviews
-from .tools.route import geocode, query_routes
-from .tools.weather import get_weather_by_date_range
+from .config import resolve_local_model_path, settings
+from .local_model import (
+    extract_tool_calls,
+    get_local_model_runner,
+    sanitize_assistant_text,
+    strip_tool_call_blocks,
+)
+from .memory import MemoryHit, memory_store
+from .tool_registry import execute_tool, get_tool_schemas
+
+logger = logging.getLogger(__name__)
 
 
 class TravelAssistantFuncCall:
-    """基于 Function Call 的旅行助手。"""
+    """Bounded-loop travel agent backed by the local Qwen model."""
 
     def __init__(
         self,
@@ -27,12 +34,19 @@ class TravelAssistantFuncCall:
         travel_date_range: str = "2025-09-15~2025-10-05",
         start_coordinates: str = "116.481028,39.989643",
         rag_api_url: str | None = None,
+        user_id: str = "guest",
+        session_id: str = "default",
     ) -> None:
         self.model_name = model_name
+        self.user_id = user_id
+        self.session_id = session_id
         self.conversation_history: List[Dict[str, str]] = []
         self.rag_api_url = rag_api_url or settings.rag_api_url
         self.last_metrics: Dict[str, Any] = {}
-        self.model_runner = get_local_model_runner(str(settings.local_model_path))
+        self.last_tool_trace: List[Dict[str, Any]] = []
+        self.last_memory_hits: List[Dict[str, Any]] = []
+        self.model_path = resolve_local_model_path(model_name)
+        self.model_runner = get_local_model_runner(str(self.model_path))
         self.user_info = {
             "name": user_name,
             "city_id": user_city_id,
@@ -41,82 +55,9 @@ class TravelAssistantFuncCall:
             "current_date": self._get_current_date(),
         }
         self._parse_travel_dates()
-        self.tools = self._build_tools()
-
-    def _build_tools(self) -> List[Dict[str, Any]]:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_travel_guide",
-                    "description": "搜索旅行攻略信息，获取目的地的详细旅游信息",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string", "description": "目的地城市名称，如'北京'、'上海'"},
-                            "search_mode": {"type": "string", "enum": ["vector", "keyword", "hybrid"], "default": "hybrid"},
-                        },
-                        "required": ["location"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather_info",
-                    "description": "查询指定地点和时间段的天气信息",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string"},
-                            "start_date": {"type": "string"},
-                            "num_days": {"type": "integer"},
-                        },
-                        "required": ["location", "start_date"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "query_route",
-                    "description": "查询两地之间的路线，包括步行、公交、驾车路线",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "start_location": {"type": "string"},
-                            "end_location": {"type": "string"},
-                            "city_code": {"type": "string", "default": "110000"},
-                        },
-                        "required": ["start_location", "end_location"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "recommend_hotels",
-                    "description": "根据用户需求推荐酒店",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"requirements": {"type": "string"}},
-                        "required": ["requirements"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_hotel_reviews",
-                    "description": "获取指定酒店的用户评价信息",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"hotel_name": {"type": "string"}},
-                        "required": ["hotel_name"],
-                    },
-                },
-            },
-        ]
+        self.tools = get_tool_schemas()
+        self.local_http = requests.Session()
+        self.local_http.trust_env = False
 
     def _get_current_date(self) -> str:
         from datetime import datetime
@@ -133,7 +74,7 @@ class TravelAssistantFuncCall:
                 self.user_info["travel_start_date"] = self.user_info["travel_date_range"]
                 self.user_info["travel_end_date"] = self.user_info["travel_date_range"]
         except Exception as exc:
-            print(f"解析出发日期出错: {exc}")
+            logger.warning("解析出发日期出错: %s", exc)
             self.user_info["travel_start_date"] = "2025-09-15"
             self.user_info["travel_end_date"] = "2025-10-05"
 
@@ -142,153 +83,103 @@ class TravelAssistantFuncCall:
         if len(self.conversation_history) > 20:
             self.conversation_history = self.conversation_history[-20:]
 
-    def search_travel_guide(self, location: str, search_mode: str = "hybrid") -> str:
-        try:
-            response = requests.post(
-                f"{self.rag_api_url}/search",
-                json={"query": location, "search_type": search_mode, "limit": 3},
-                timeout=10,
-            )
-            if response.status_code != 200:
-                return "旅行攻略查询服务暂时不可用"
-            result = response.json()
-            guides = [item["content"] for item in result.get("results", []) if "content" in item]
-            return "\n\n".join(guides) if guides else "未找到相关旅行攻略信息"
-        except Exception as exc:
-            return f"旅行攻略查询出错: {exc}"
-
-    def get_weather_info(self, location: str, start_date: str, num_days: int = 1) -> str:
-        try:
-            city_id_map = {"北京": "101010100", "上海": "101020100", "广州": "101280101", "深圳": "101280601", "杭州": "101210101", "南京": "101190101"}
-            if location in city_id_map:
-                location_id = city_id_map[location]
-            elif location.isdigit():
-                location_id = location
-            else:
-                location_id = self.user_info["city_id"]
-
-            weather_list = get_weather_by_date_range(location_id, start_date, num_days)
-            if not weather_list:
-                return f"无法获取{location}在{start_date}起{num_days}天的天气信息"
-
-            lines = [f"天气信息({location} - {start_date}起{num_days}天):"]
-            for index, weather in enumerate(weather_list, 1):
-                lines.append(f"\n第{index}天 ({weather['日期']}):")
-                lines.append(f"  白天: {weather['白天天气']}，夜间: {weather['夜间天气']}")
-                lines.append(f"  温度: {weather['最低温']} ~ {weather['最高温']}")
-            return "\n".join(lines)
-        except Exception as exc:
-            return f"天气查询出错: {exc}"
-
-    def query_route(self, start_location: str, end_location: str, city_code: str = "110000") -> str:
-        try:
-            if "," in start_location and len(start_location.split(",")) == 2:
-                start_coords = start_location
-            elif start_location == "当前位置":
-                start_coords = self.user_info["start_coordinates"]
-            else:
-                try:
-                    start_coords = geocode(start_location)
-                except Exception:
-                    start_coords = self.user_info["start_coordinates"]
-
-            routes = query_routes(start_coords, end_location, city_code)
-            lines = [f"从 {start_location} 到 {end_location} 的路线:"]
-            for mode, info in routes.items():
-                lines.append(f"\n【{mode}】")
-                if not info:
-                    lines.append("暂无路线信息")
-                    continue
-                lines.append(f"总时间: {info['总时间(分钟)']}分钟")
-                if "总距离(米)" in info:
-                    lines.append(f"总距离: {info['总距离(米)']}米")
-                if info.get("票价(元)") not in [None, "未知"]:
-                    lines.append(f"票价: {info['票价(元)']}元")
-                if info.get("过路费(元)") not in [None, "0"]:
-                    lines.append(f"过路费: {info['过路费(元)']}元")
-                if info.get("详细路线"):
-                    lines.append("路线: " + " → ".join(info["详细路线"][:3]))
-            return "\n".join(lines)
-        except Exception as exc:
-            return f"路线查询出错: {exc}"
-
-    def recommend_hotels(self, requirements: str) -> str:
-        try:
-            hotels = get_hotel_recommendations(requirements)
-            if not hotels:
-                return "暂时没有找到符合您需求的酒店推荐"
-            lines = ["根据您的需求，推荐以下酒店:"]
-            for index, hotel in enumerate(hotels[:3], 1):
-                lines.append(f"\n酒店{index}: {hotel['hotel_name']}")
-                lines.append(f"位置: {hotel['location']}")
-                if hotel.get("price_range"):
-                    lines.append(f"价格: {hotel['price_range']}")
-                if hotel.get("rating"):
-                    lines.append(f"评分: {hotel['rating']}/5")
-                if hotel.get("amenities"):
-                    lines.append(f"设施: {', '.join(hotel['amenities'][:4])}")
-                if hotel.get("distance_to_transport"):
-                    lines.append(f"交通: {hotel['distance_to_transport']}")
-            return "\n".join(lines)
-        except Exception as exc:
-            return f"酒店推荐出错: {exc}"
-
-    def get_hotel_reviews_func(self, hotel_name: str) -> str:
-        try:
-            reviews = get_hotel_reviews(hotel_name)
-            if not reviews:
-                return f"暂时没有找到{hotel_name}的用户评价信息"
-            lines = [f"{hotel_name}的用户评价:"]
-            for index, review in enumerate(reviews[:2], 1):
-                lines.append(f"\n评价{index}:")
-                lines.append(f"评分: {review.get('rating', '未知')}/5")
-                lines.append(f"评论: {review.get('review_content', '')}")
-            return "\n".join(lines)
-        except Exception as exc:
-            return f"酒店评价查询出错: {exc}"
-
     def _should_continue_tool_chain(self, function_name: str, result: str) -> bool:
         if function_name == "recommend_hotels":
             return "酒店" in result and ("位置" in result or "价格" in result)
-        if function_name == "search_travel_guide":
+        if function_name in {"search_travel_guide", "web_search_travel"}:
             return not ("未找到" in result or "不可用" in result or len(result.strip()) < 50)
         return False
 
-    def call_function(self, function_name: str, arguments: dict) -> str:
-        if function_name == "search_travel_guide":
-            return self.search_travel_guide(arguments.get("location", ""), arguments.get("search_mode", "hybrid"))
-        if function_name == "get_weather_info":
-            return self.get_weather_info(arguments.get("location", ""), arguments.get("start_date", self.user_info["travel_start_date"]), arguments.get("num_days", 1))
-        if function_name == "query_route":
-            return self.query_route(arguments.get("start_location", self.user_info["start_coordinates"]), arguments.get("end_location", ""), arguments.get("city_code", "110000"))
-        if function_name == "recommend_hotels":
-            return self.recommend_hotels(arguments.get("requirements", ""))
-        if function_name == "get_hotel_reviews":
-            return self.get_hotel_reviews_func(arguments.get("hotel_name", ""))
-        return f"未知函数: {function_name}"
-
-    def _build_system_prompt(self) -> str:
+    def _build_system_prompt(self, memory_hits: List[MemoryHit] | None = None) -> str:
+        memory_lines = ""
+        if memory_hits:
+            memory_lines = "\n\n可用记忆（仅在相关时使用，不要泄露记忆系统细节）：\n" + "\n".join(
+                f"- [{hit.category}] {hit.content}" for hit in memory_hits
+            )
         return f"""
-你是一个专业的旅行助手。请严格围绕旅行场景回答，并优先按下面的工具链工作：
+你是一个专业的旅行助手。请严格围绕旅行场景回答，并按 bounded agent loop 工作：
 
-1. 旅行规划：先调用 `search_travel_guide`，再按需要调用 `get_weather_info`。
+1. 旅行规划：优先调用 `search_travel_guide`，必要时调用 `get_weather_info`。
 2. 路线导航：优先调用 `query_route`。
-3. 酒店相关：先调用 `recommend_hotels`，再调用 `get_hotel_reviews`。
-4. 信息不足时先追问，不要猜测。
-5. 非旅行相关问题礼貌拒绝。
+3. 酒店相关：先调用 `recommend_hotels`，再按需要调用 `get_hotel_reviews`。
+4. 需要近期信息、开放时间、避坑提醒、政策变化或本地知识库不足时，调用 `web_search_travel`。
+5. 信息不足时先追问，不要猜测；非旅行相关问题礼貌拒绝。
+6. 不要重复调用完全相同参数的工具；工具结果足够后直接总结最终答案。
+7. 酒店推荐/评价若来自生成式工具，必须提醒用户核验真实价格、房态和评论来源。
 
 用户信息：
 - 用户名: {self.user_info['name']}
 - 当前城市ID: {self.user_info['city_id']}
 - 出发日期: {self.user_info['travel_date_range']}
 - 起点坐标: {self.user_info['start_coordinates']}
+{memory_lines}
 """.strip()
+
+    def _preview_text(self, text: str, limit: int = 160) -> str:
+        compact = " ".join(str(text).split())
+        if len(compact) <= limit:
+            return compact
+        return compact[:limit] + "..."
+
+    def _tool_context(self) -> Dict[str, Any]:
+        return {
+            "user_info": self.user_info,
+            "rag_api_url": self.rag_api_url,
+            "local_http": self.local_http,
+        }
+
+    def _generate_direct_answer(self, messages: List[Dict[str, Any]]) -> tuple[str, float]:
+        direct_messages = list(messages)
+        direct_messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "工具结果已经提供完成。不要再次调用任何工具。"
+                    "请直接基于现有上下文回答用户，优先提炼对当前问题最有用的信息。"
+                ),
+            }
+        )
+        direct_text, latency_ms = self.model_runner.generate(direct_messages, tools=None)
+        return sanitize_assistant_text(direct_text), latency_ms
+
+    def _record_final_metrics(
+        self,
+        t_start: float,
+        first_round_latency_ms: float,
+        followup_latency_ms: float,
+        final_round_latency_ms: float,
+        tool_calls_metrics: List[Dict[str, Any]],
+        extra: Dict[str, Any] | None = None,
+    ) -> None:
+        self.last_metrics = {
+            "total_latency_ms": (time.time() - t_start) * 1000.0,
+            "first_api_latency_ms": first_round_latency_ms,
+            "second_api_latency_ms": followup_latency_ms,
+            "final_api_latency_ms": final_round_latency_ms,
+            "tool_calls": tool_calls_metrics,
+            "tool_trace": self.last_tool_trace,
+            "memory_hits": self.last_memory_hits,
+            "model_name": self.model_name,
+            "model_path": str(self.model_path),
+            "agent_max_rounds": settings.agent_max_rounds,
+        }
+        if extra:
+            self.last_metrics.update(extra)
 
     def process_user_input(self, user_input: str) -> str:
         t_start = time.time()
         self.last_metrics = {}
+        self.last_tool_trace = []
+        self.last_memory_hits = []
+
+        memory_hits = memory_store.search_memories(self.user_id, user_input, self.session_id)
+        self.last_memory_hits = [
+            {"id": hit.id, "category": hit.category, "content": hit.content, "score": hit.score}
+            for hit in memory_hits
+        ]
+        self.conversation_history = memory_store.recent_messages_for_prompt(self.user_id, self.session_id, limit=20)
         self.add_to_history("user", user_input)
-        messages: List[Dict[str, Any]] = [{"role": "system", "content": self._build_system_prompt()}]
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": self._build_system_prompt(memory_hits)}]
         messages.extend(self.conversation_history)
 
         try:
@@ -297,11 +188,27 @@ class TravelAssistantFuncCall:
             followup_latency_ms = 0.0
             final_round_latency_ms = 0.0
             tool_calls_metrics: List[Dict[str, Any]] = []
+            logger.info(
+                "[session=%s user=%s] user_input=%s model=%s model_path=%s",
+                self.session_id,
+                self.user_id,
+                self._preview_text(user_input),
+                self.model_name,
+                self.model_path,
+            )
 
-            for round_index in range(4):
+            for round_index in range(settings.agent_max_rounds):
                 assistant_text, latency_ms = self.model_runner.generate(messages, tools=self.tools)
-                assistant_content = strip_tool_call_blocks(assistant_text).strip()
+                assistant_content = sanitize_assistant_text(strip_tool_call_blocks(assistant_text))
                 parsed_tool_calls = extract_tool_calls(assistant_text)
+                logger.info(
+                    "[session=%s] round=%s latency_ms=%.2f parsed_tool_calls=%s raw_preview=%s",
+                    self.session_id,
+                    round_index + 1,
+                    latency_ms,
+                    len(parsed_tool_calls),
+                    self._preview_text(assistant_text),
+                )
 
                 if round_index == 0:
                     first_round_latency_ms = latency_ms
@@ -311,18 +218,18 @@ class TravelAssistantFuncCall:
                     final_round_latency_ms = latency_ms
 
                 if not parsed_tool_calls:
-                    content = assistant_content or assistant_text.strip()
+                    content = assistant_content or sanitize_assistant_text(assistant_text)
                     if not content:
                         content = "抱歉，我暂时无法生成有效回复。"
                     self.add_to_history("assistant", content)
-                    t_end = time.time()
-                    self.last_metrics = {
-                        "total_latency_ms": (t_end - t_start) * 1000.0,
-                        "first_api_latency_ms": first_round_latency_ms,
-                        "second_api_latency_ms": followup_latency_ms,
-                        "final_api_latency_ms": final_round_latency_ms,
-                        "tool_calls": tool_calls_metrics,
-                    }
+                    memory_store.extract_memories_from_turn(self.user_id, self.session_id, user_input, content)
+                    self._record_final_metrics(
+                        t_start,
+                        first_round_latency_ms,
+                        followup_latency_ms,
+                        final_round_latency_ms,
+                        tool_calls_metrics,
+                    )
                     return content
 
                 assistant_message = {
@@ -336,16 +243,25 @@ class TravelAssistantFuncCall:
                 for tool_index, tool_call in enumerate(parsed_tool_calls):
                     function_name = tool_call["name"]
                     arguments = tool_call.get("arguments", {}) or {}
+                    if not isinstance(arguments, dict):
+                        arguments = {}
                     tool_key = (
                         function_name,
                         json.dumps(arguments, ensure_ascii=False, sort_keys=True),
                     )
                     if tool_key in seen_tools:
+                        logger.warning(
+                            "[session=%s] round=%s skip_duplicate_tool=%s arguments=%s",
+                            self.session_id,
+                            round_index + 1,
+                            function_name,
+                            json.dumps(arguments, ensure_ascii=False),
+                        )
                         continue
 
                     seen_tools.add(tool_key)
                     had_new_tool = True
-                    tool_call_id = f"call_{round_index}_{tool_index}"
+                    tool_call_id = f"call_{round_index}_{tool_index}_{int(time.time() * 1000)}"
                     assistant_message["tool_calls"].append(
                         {
                             "id": tool_call_id,
@@ -357,27 +273,64 @@ class TravelAssistantFuncCall:
                         }
                     )
 
-                    result = self.call_function(function_name, arguments)
+                    result_payload = execute_tool(function_name, arguments, self._tool_context())
+                    result = result_payload["content"]
+                    trace_item = {
+                        "id": tool_call_id,
+                        "round": round_index + 1,
+                        "name": function_name,
+                        "arguments": arguments,
+                        "status": result_payload["status"],
+                        "latency_ms": result_payload["latency_ms"],
+                        "result_preview": self._preview_text(result, 240),
+                        "error": result_payload.get("error"),
+                    }
+                    self.last_tool_trace.append(trace_item)
+                    memory_store.add_tool_call(
+                        tool_call_id,
+                        self.session_id,
+                        self.user_id,
+                        function_name,
+                        arguments,
+                        result_payload["status"],
+                        result_payload["latency_ms"],
+                        self._preview_text(result, 500),
+                        result_payload.get("error"),
+                    )
                     pending_tool_results.append((tool_call_id, result))
                     tool_calls_metrics.append(
                         {
                             "name": function_name,
+                            "status": result_payload["status"],
+                            "latency_ms": result_payload["latency_ms"],
                             "should_continue_chain": self._should_continue_tool_chain(function_name, result),
                         }
                     )
 
                 if not had_new_tool:
-                    fallback_content = assistant_content or strip_tool_call_blocks(assistant_text) or "抱歉，我在本地推理时陷入了重复工具调用。"
+                    fallback_content, forced_latency_ms = self._generate_direct_answer(messages)
+                    if not fallback_content:
+                        fallback_content = (
+                            assistant_content
+                            or sanitize_assistant_text(strip_tool_call_blocks(assistant_text))
+                            or "抱歉，我在本地推理时陷入了重复工具调用。"
+                        )
+                    final_round_latency_ms += forced_latency_ms
                     self.add_to_history("assistant", fallback_content.strip())
-                    t_end = time.time()
-                    self.last_metrics = {
-                        "total_latency_ms": (t_end - t_start) * 1000.0,
-                        "first_api_latency_ms": first_round_latency_ms,
-                        "second_api_latency_ms": followup_latency_ms,
-                        "final_api_latency_ms": final_round_latency_ms,
-                        "tool_calls": tool_calls_metrics,
-                        "error": "重复工具调用被提前终止",
-                    }
+                    memory_store.extract_memories_from_turn(
+                        self.user_id,
+                        self.session_id,
+                        user_input,
+                        fallback_content.strip(),
+                    )
+                    self._record_final_metrics(
+                        t_start,
+                        first_round_latency_ms,
+                        followup_latency_ms,
+                        final_round_latency_ms,
+                        tool_calls_metrics,
+                        {"error": "重复工具调用被提前终止"},
+                    )
                     return fallback_content.strip()
 
                 messages.append(assistant_message)
@@ -390,29 +343,38 @@ class TravelAssistantFuncCall:
                         }
                     )
 
-            final_text, final_round_latency_ms = self.model_runner.generate(messages, tools=self.tools)
-            final_content = strip_tool_call_blocks(final_text).strip() or final_text.strip() or "抱歉，我未能在限定轮次内完成推理。"
+            final_text, final_latency_ms = self.model_runner.generate(messages, tools=None)
+            final_round_latency_ms += final_latency_ms
+            final_content = (
+                sanitize_assistant_text(strip_tool_call_blocks(final_text))
+                or sanitize_assistant_text(final_text)
+                or "抱歉，我未能在限定轮次内完成推理。"
+            )
             self.add_to_history("assistant", final_content)
-            t_end = time.time()
-            self.last_metrics = {
-                "total_latency_ms": (t_end - t_start) * 1000.0,
-                "first_api_latency_ms": first_round_latency_ms,
-                "second_api_latency_ms": followup_latency_ms,
-                "final_api_latency_ms": final_round_latency_ms,
-                "tool_calls": tool_calls_metrics,
-                "warning": "达到最大工具轮次后返回最终生成结果",
-            }
+            memory_store.extract_memories_from_turn(self.user_id, self.session_id, user_input, final_content)
+            self._record_final_metrics(
+                t_start,
+                first_round_latency_ms,
+                followup_latency_ms,
+                final_round_latency_ms,
+                tool_calls_metrics,
+                {"warning": "达到最大工具轮次后返回最终生成结果"},
+            )
             return final_content
         except Exception as exc:
             error_msg = f"处理请求时出错: {exc}"
+            logger.exception("[session=%s] process_user_input_failed", self.session_id)
             self.add_to_history("assistant", error_msg)
-            t_end = time.time()
             self.last_metrics = {
-                "total_latency_ms": (t_end - t_start) * 1000.0,
+                "total_latency_ms": (time.time() - t_start) * 1000.0,
                 "first_api_latency_ms": 0.0,
                 "second_api_latency_ms": 0.0,
                 "final_api_latency_ms": 0.0,
                 "tool_calls": [],
+                "tool_trace": self.last_tool_trace,
+                "memory_hits": self.last_memory_hits,
                 "error": str(exc),
+                "model_name": self.model_name,
+                "model_path": str(self.model_path),
             }
             return error_msg

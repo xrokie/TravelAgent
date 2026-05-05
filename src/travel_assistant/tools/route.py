@@ -6,6 +6,8 @@ from ..config import settings
 
 
 def geocode(address: str) -> str:
+    if not settings.amap_key:
+        raise ValueError("AMAP_KEY 未配置，无法调用高德地图服务")
     url = "https://restapi.amap.com/v3/geocode/geo"
     resp = requests.get(url, params={"address": address, "key": settings.amap_key}, timeout=10).json()
     if resp.get("status") == "1" and resp.get("geocodes"):
@@ -14,6 +16,8 @@ def geocode(address: str) -> str:
 
 
 def get_walking(origin: str, destination: str):
+    if not settings.amap_key:
+        return None
     resp = requests.get("https://restapi.amap.com/v3/direction/walking", params={"origin": origin, "destination": destination, "key": settings.amap_key}, timeout=10).json()
     if resp.get("status") == "1" and resp.get("route", {}).get("paths"):
         path = resp["route"]["paths"][0]
@@ -22,6 +26,8 @@ def get_walking(origin: str, destination: str):
 
 
 def get_transit(origin: str, destination: str, city_code: str):
+    if not settings.amap_key:
+        return None
     resp = requests.get("https://restapi.amap.com/v3/direction/transit/integrated", params={"origin": origin, "destination": destination, "city": city_code, "key": settings.amap_key}, timeout=10).json()
     if resp.get("status") == "1" and resp.get("route", {}).get("transits"):
         transit = resp["route"]["transits"][0]
@@ -37,6 +43,8 @@ def get_transit(origin: str, destination: str, city_code: str):
 
 
 def get_driving(origin: str, destination: str):
+    if not settings.amap_key:
+        return None
     resp = requests.get("https://restapi.amap.com/v3/direction/driving", params={"origin": origin, "destination": destination, "extensions": "all", "key": settings.amap_key}, timeout=10).json()
     if resp.get("status") == "1" and resp.get("route", {}).get("paths"):
         path = resp["route"]["paths"][0]
@@ -45,5 +53,7 @@ def get_driving(origin: str, destination: str):
 
 
 def query_routes(start_coords: str, end_place: str, city_code: str = "110000"):
+    if not settings.amap_key:
+        return {"步行": None, "公交": None, "驾车/打车": None, "错误": "AMAP_KEY 未配置"}
     destination = geocode(end_place)
     return {"步行": get_walking(start_coords, destination), "公交": get_transit(start_coords, destination, city_code), "驾车/打车": get_driving(start_coords, destination)}

@@ -8,12 +8,32 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
 from .config import settings
 
 TOOL_CALL_PATTERN = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+THINK_BLOCK_PATTERN = re.compile(r"<think>\s*.*?\s*</think>\s*", re.DOTALL)
+SPECIAL_TOKEN_PATTERN = re.compile(r"</?tool_response>|<\|im_end\|>|<\|endoftext\|>")
+torch = None
+AutoModelForCausalLM = None
+AutoTokenizer = None
+
+
+def _ensure_ml_dependencies():
+    global torch, AutoModelForCausalLM, AutoTokenizer
+    if torch is not None and AutoModelForCausalLM is not None and AutoTokenizer is not None:
+        return
+    try:
+        import torch as torch_module
+        from transformers import AutoModelForCausalLM as model_cls
+        from transformers import AutoTokenizer as tokenizer_cls
+    except Exception as exc:
+        raise RuntimeError(
+            "本地模型依赖未安装或当前平台不可用。请在 4080/Linux 训练推理环境安装 torch/transformers，"
+            "非推理 API 可继续使用。"
+        ) from exc
+    torch = torch_module
+    AutoModelForCausalLM = model_cls
+    AutoTokenizer = tokenizer_cls
 
 
 def extract_assistant_content(decoded: str) -> str:
@@ -28,6 +48,13 @@ def extract_assistant_content(decoded: str) -> str:
             content = content.split(end_tag, 1)[0]
         return content.strip()
     return decoded.strip()
+
+
+def sanitize_assistant_text(text: str) -> str:
+    cleaned = THINK_BLOCK_PATTERN.sub("", text)
+    cleaned = SPECIAL_TOKEN_PATTERN.sub("", cleaned)
+    cleaned = strip_tool_call_blocks(cleaned)
+    return cleaned.strip()
 
 
 def extract_tool_calls(text: str) -> List[Dict[str, Any]]:
@@ -62,11 +89,13 @@ class LocalQwenRunner:
         self.runtime_device = self._resolve_runtime_device()
 
     def _resolve_runtime_device(self) -> str:
+        _ensure_ml_dependencies()
         if settings.local_model_device:
             return settings.local_model_device
         return "cuda" if torch.cuda.is_available() else "cpu"
 
     def _resolve_torch_dtype(self):
+        _ensure_ml_dependencies()
         if not self.runtime_device.startswith("cuda"):
             return None
         if torch.cuda.is_bf16_supported():
@@ -74,13 +103,20 @@ class LocalQwenRunner:
         return torch.float16
 
     def _supports_tools_kw(self) -> bool:
+        return self._supports_chat_template_kw("tools")
+
+    def _supports_enable_thinking_kw(self) -> bool:
+        return self._supports_chat_template_kw("enable_thinking")
+
+    def _supports_chat_template_kw(self, name: str) -> bool:
         try:
             sig = inspect.signature(self.tokenizer.apply_chat_template)
-            return any(param.name == "tools" for param in sig.parameters.values())
+            return any(param.name == name for param in sig.parameters.values())
         except Exception:
             return False
 
     def _ensure_loaded(self) -> None:
+        _ensure_ml_dependencies()
         if self.tokenizer is not None and self.model is not None:
             return
 
@@ -106,6 +142,11 @@ class LocalQwenRunner:
         self.model.eval()
         if hasattr(self.model, "config"):
             self.model.config.use_cache = True
+        if hasattr(self.model, "generation_config"):
+            # Avoid transformers warnings when forcing deterministic decoding.
+            self.model.generation_config.temperature = None
+            self.model.generation_config.top_p = None
+            self.model.generation_config.top_k = None
 
     def _prepare_inputs(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]):
         self._ensure_loaded()
@@ -116,6 +157,8 @@ class LocalQwenRunner:
         }
         if tools and self._supports_tools_kw():
             kwargs["tools"] = tools
+        if self._supports_enable_thinking_kw():
+            kwargs["enable_thinking"] = False
         inputs = self.tokenizer.apply_chat_template(messages, **kwargs)
 
         if isinstance(inputs, torch.Tensor):

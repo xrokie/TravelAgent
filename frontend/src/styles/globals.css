@@ -38,6 +38,7 @@ button {
   flex: 1;
   display: flex;
   padding: 16px;
+  min-height: 0;
 }
 
 .card {
@@ -76,4 +77,18 @@ button {
   outline: none;
   border-color: #2bb4a0;
   box-shadow: 0 0 0 1px rgba(43, 180, 160, 0.3);
+}
+
+@media (max-width: 980px) {
+  .app-main {
+    flex-direction: column;
+    padding: 8px;
+  }
+
+  .app-main > aside {
+    width: 100% !important;
+    max-height: 42vh;
+    border-right: none !important;
+    border-bottom: 1px solid #e5e7eb;
+  }
 }

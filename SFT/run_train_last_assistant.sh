@@ -16,7 +16,7 @@ python3 /root/autodl-tmp/Agent+SFT/demo/train_qwen_last_assistant_lora.py \
   --train_file "${TRAIN_FILE}" \
   --model_name_or_path "${MODEL_PATH}" \
   --output_dir "${OUTPUT_DIR}" \
-  --max_seq_length 20000 \
+  --max_seq_length "${MAX_SEQ_LENGTH:-4096}" \
   --per_device_train_batch_size 1 \
   --gradient_accumulation_steps 8 \
   --learning_rate 2e-5 \
